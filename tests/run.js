@@ -71,14 +71,17 @@ run("*", "foo bar foo", 0, "*x", "foo bar oo", 8);
 run("u textarea no crash", "abc", 0, "xu", "bc", null);
 
 // ── Autocomplétion ──
-function acTest(name, text, typed, settings, check) {
+function acTest(name, text, typed, settings, check, pageHtml = "") {
   return new Promise((resolve) => {
-    const dom = new JSDOM(`<textarea id=t></textarea>`, { runScripts: "outside-only", pretendToBeVisual: true });
-    const w = dom.window; w.document.execCommand = () => false; w.eval(src);
+    const dom = new JSDOM(`${pageHtml}<textarea id=t></textarea>`, { runScripts: "outside-only", pretendToBeVisual: true });
+    const w = dom.window; w.document.execCommand = () => false;
+    Object.defineProperty(w.HTMLElement.prototype, "innerText", { get() { return this.textContent; } });
+    w.eval(src);
     if (settings) w.document.dispatchEvent(new w.CustomEvent("vimanywhere:settings", { detail: JSON.stringify(settings) }));
     const t = w.document.getElementById("t");
     t.value = text; t.focus(); t.setSelectionRange(text.length, text.length);
-    t.dispatchEvent(new w.KeyboardEvent("keydown", { key: typed, bubbles: true, cancelable: true }));
+    if (typed) t.dispatchEvent(new w.KeyboardEvent("keydown", { key: typed, bubbles: true, cancelable: true }));
+    else t.dispatchEvent(new w.InputEvent("input", { bubbles: true, inputType: "insertText", data: "o" }));
     setTimeout(() => {
       const host = w.document.querySelector("vim-anywhere-ui");
       const items = host ? [...host.shadowRoot.querySelectorAll(".it")].map((n) => n.firstChild.textContent) : [];
@@ -86,7 +89,7 @@ function acTest(name, text, typed, settings, check) {
       const ok = check(items, press, t);
       if (!ok) { fails++; console.log("FAIL", name, items, JSON.stringify(t.value)); } else console.log("ok  ", name);
       resolve();
-    }, 30);
+    }, 120);
   });
 }
 (async () => {
@@ -100,6 +103,58 @@ function acTest(name, text, typed, settings, check) {
     (items) => items[0] === "etudiant" && items.includes("etudiant.id_etudiant"));
   await acTest("ac mes mots table.colonne", "where id", "d", { customWords: "etudiant.id_etudiant" },
     (items) => items.includes("id_etudiant"));
+  await acTest("ac membres après « table. » (mes mots)", "select etudiant.", ".", { customWords: "etudiant.nom etudiant.prenom cours.titre" },
+    (items) => items.length === 2 && items.includes("nom") && items.includes("prenom"));
+  await acTest("ac membres après « obj. » (code)", "df.groupby(x)\ndf.", ".", null,
+    (items) => items[0] === "groupby");
+  await acTest("ac mots accentués", "année = 1\nann", "n", null,
+    (items, press, t) => items[0] === "année" && (press("Tab"), t.value.endsWith("année")));
+  await acTest("ac mots de la page (énoncé)", "select * from ins", "s", null,
+    (items) => items.includes("inscriptions"), "<p>Tables : etudiants(id, nom), inscriptions(id_etudiant, id_cours)</p>");
+  await acTest("ac mots de la page désactivés", "select * from ins", "s", { acPageWords: false },
+    (items) => !items.includes("inscriptions"), "<p>Tables : inscriptions</p>");
+  await acTest("ac déclenché par l'événement input", "total = 1\nto", "", null,
+    (items) => items[0] === "total");
+  await acTest("ac garde le défilement / 15 résultats max", Array.from({ length: 30 }, (_, i) => "var" + i).join(" ") + "\nva", "r", null,
+    (items) => items.length === 15);
+  await shortcutTest();
+  await backgroundTest();
   console.log(fails ? fails + " échec(s)" : "tous les tests passent");
   process.exit(fails ? 1 : 0);
 })();
+
+// ── Raccourci Alt+Maj+A ──
+function shortcutTest() {
+  return new Promise((resolve) => {
+    const dom = new JSDOM(`<textarea id=t></textarea>`, { runScripts: "outside-only", pretendToBeVisual: true });
+    const w = dom.window; w.document.execCommand = () => false; w.eval(src);
+    const t = w.document.getElementById("t");
+    t.value = "select * from etudiant.nom where"; t.focus(); t.setSelectionRange(17, 17);
+    let got = null;
+    w.document.addEventListener("vimanywhere:addwords", (e) => (got = e.detail));
+    t.dispatchEvent(new w.KeyboardEvent("keydown", { key: "A", code: "KeyA", altKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    if (got !== "etudiant.nom") { fails++; console.log("FAIL raccourci Alt+Maj+A", got); } else console.log("ok   raccourci Alt+Maj+A (mot sous le curseur)");
+    resolve();
+  });
+}
+
+// ── Service worker : enregistrement des mots ──
+async function backgroundTest() {
+  const vm = require("vm");
+  const store = { customWords: "etudiant" };
+  const listeners = {};
+  const ev = (name) => ({ addListener: (f) => (listeners[name] = f) });
+  const chrome = {
+    contextMenus: { removeAll: (cb) => cb(), create() {}, update(_, __, cb) { cb && cb(); }, onClicked: ev("click") },
+    runtime: { onInstalled: ev("installed"), onStartup: ev("startup"), onMessage: ev("message"), lastError: null },
+    storage: { sync: { get: async (d) => ({ ...d, ...store }), set: async (o) => Object.assign(store, o) } },
+    action: { setBadgeBackgroundColor() {}, setBadgeText() {} },
+    tabs: { sendMessage() {} },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", "extension", "background.js"), "utf8"), { chrome, setTimeout, console });
+  const send = (text) => new Promise((res) => listeners.message({ type: "va-add", text }, { tab: { id: 1 } }, res));
+  const r1 = await send("SELECT nom, etudiant FROM inscription;");
+  const r2 = await send("nom");
+  const ok = r1.added.join() === "SELECT,nom,FROM,inscription" && store.customWords === "etudiant\nSELECT nom FROM inscription" && r2.added.length === 0;
+  if (!ok) { fails++; console.log("FAIL service worker", r1, r2, JSON.stringify(store.customWords)); } else console.log("ok   service worker : ajout sans doublons");
+}

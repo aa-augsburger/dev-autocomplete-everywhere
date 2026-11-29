@@ -65,12 +65,14 @@
     <label class="switch"><input type="checkbox" data-k="acMonaco"><span></span></label></div>
   <div class="row"><div>Entrée valide la suggestion<small>sinon seulement Tab</small></div>
     <label class="switch"><input type="checkbox" data-k="acEnter"><span></span></label></div>
+  <div class="row"><div>Mots de la page<small>énoncé, schéma de la base…</small></div>
+    <label class="switch"><input type="checkbox" data-k="acPageWords"><span></span></label></div>
   <div class="row"><div>Caractères avant suggestion</div>
     <input type="number" min="1" max="6" data-k="minChars"></div>
   <div class="sep"></div>
   <div class="words">
     <div class="wh"><span>Mes mots</span><small id="wc"></small></div>
-    <small>Tables, colonnes, variables… proposés partout. Séparés par espaces, virgules ou retours à la ligne. <code>etudiant.nom</code> ajoute aussi <code>etudiant</code> et <code>nom</code>.</small>
+    <small>Tables, colonnes, variables… proposés partout. Séparés par espaces, virgules ou retours à la ligne. <code>etudiant.nom</code> ajoute aussi <code>etudiant</code> et <code>nom</code>, et propose <code>nom</code> après <code>etudiant.</code><br>Ajout rapide : clic droit → « Ajouter à mes mots », ou <b>Alt+Maj+A</b> sur un mot.</small>
     <textarea id="words" spellcheck="false" placeholder="etudiant cours inscription&#10;id_etudiant nom prenom note"></textarea>
   </div>
 </section>

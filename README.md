@@ -36,15 +36,28 @@ Un 2e Échap en NORMAL est laissé au site (fermer une modale, etc.).
 - `y` copie aussi dans le presse-papiers système (désactivable)
 
 ## Autocomplétion
-Mots du texte courant + mots-clés du langage (Python, SQL, JS/TS, Java, C++, Go, Rust).
-Le langage est lu dans l'éditeur (Ace, CodeMirror, Monaco) ; sinon il est deviné d'après le code.
-En SQL, les mots-clés suivent ta casse : `sel` → `select`, `SEL` → `SELECT`.
+Sources, par ordre de priorité :
+1. **membre** — après `etudiant.`, les colonnes connues (`etudiant.nom` dans Mes mots, ou déjà écrites dans le code)
+2. **code** — les mots déjà présents dans l'éditeur
+3. **perso** — ta liste « Mes mots »
+4. **page** — les mots visibles sur la page (énoncé de l'exercice, schéma de la base…), désactivable
+5. **mot-clé** — Python, SQL, JS/TS, Java, C++, Go, Rust
 
-**Tab** ou **Entrée** acceptent (Entrée désactivable dans le popup) · **↑ ↓** ou **Ctrl-j / Ctrl-k** naviguent · **Ctrl-Espace** force · **Échap** ferme.
+Le langage est lu dans l'éditeur (Ace, CodeMirror, Monaco) ; sinon il est deviné d'après le code.
+En SQL, les mots-clés suivent ta casse : `sel` → `select`, `SEL` → `SELECT`. Les mots accentués (`année`, `élève`) sont pris en charge.
+
+**Tab** ou **Entrée** acceptent (Entrée désactivable dans le menu) · **↑ ↓** ou **Ctrl-j / Ctrl-k** naviguent · **Ctrl-Espace** force · **Échap** ferme.
+La liste s'affiche au-dessus de tout (y compris les fenêtres modales du site) et défile jusqu'à 15 résultats.
 
 ## Mes mots
-Dans le menu de l'extension, la zone **Mes mots** sert à enregistrer des noms qui reviennent souvent : tables et colonnes d'une base de données, variables, etc. Ils sont proposés dans tous les champs (tag « perso »).
-Séparés par espaces, virgules ou retours à la ligne. `etudiant.nom` propose `etudiant.nom`, `etudiant` et `nom`.
+Liste de noms qui reviennent souvent (tables et colonnes d'une base de données, variables…), proposés partout avec le tag « perso ».
+
+Trois façons d'ajouter des mots :
+- **Clic droit** sur un mot ou une sélection → « Ajouter « … » à mes mots »
+- **Alt+Maj+A** : ajoute la sélection ou le mot sous le curseur. Fonctionne aussi dans Monaco (LeetCode), qui a son propre menu clic droit.
+- À la main, dans la zone **Mes mots** du menu de l'extension
+
+Les mots sont séparés par espaces, virgules ou retours à la ligne. `etudiant.nom` propose `etudiant.nom`, `etudiant` et `nom`, et propose `nom` dès que tu tapes `etudiant.`
 Sauvegarde automatique, synchronisée avec ton compte Chrome (limite d'environ 8 Ko, soit plusieurs centaines de mots).
 
 ## Remarques
@@ -58,7 +71,8 @@ Sauvegarde automatique, synchronisée avec ton compte Chrome (limite d'environ 8
 extension/
   manifest.json      Manifest V3
   main.js            moteur Vim, adaptateurs d'éditeurs, autocomplétion, interface (monde MAIN de la page)
-  bridge.js          relaie les réglages chrome.storage vers main.js (monde isolé)
+  bridge.js          relaie les réglages chrome.storage vers main.js (monde isolé) + mot sous la souris au clic droit
+  background.js      service worker : menu clic droit, enregistrement dans « Mes mots »
   popup.html/.js     menu de réglages
   defaults.js        réglages par défaut
   monaco-vim.js      monaco-vim (MIT) emballé pour être chargé à la demande — généré, ne pas éditer

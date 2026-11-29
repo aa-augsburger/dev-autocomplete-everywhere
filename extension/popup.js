@@ -18,6 +18,10 @@
   const countWords = (v) => v.split(/[\s,;]+/).filter(Boolean).length;
   const showCount = () => { const n = countWords(ta.value); wc.textContent = n ? n + " mot" + (n > 1 ? "s" : "") : ""; };
   ta.value = s.customWords || ""; showCount();
+  // mots ajoutés pendant que le menu est ouvert (clic droit, Alt+Maj+A)
+  chrome.storage.onChanged.addListener((ch) => {
+    if (ch.customWords && document.activeElement !== ta) { ta.value = ch.customWords.newValue || ""; showCount(); }
+  });
   let t = null;
   ta.addEventListener("input", () => {
     showCount();

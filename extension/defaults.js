@@ -7,6 +7,7 @@ const VA_DEFAULTS = {
   acInEditors: true,    // autocomplétion aussi dans CodeMirror / Ace (si pas de popup natif)
   acMonaco: true,       // autocomplétion dans Monaco (LeetCode)
   acEnter: true,        // Entrée valide la suggestion
+  acPageWords: true,    // mots visibles sur la page (énoncé, schéma de BD…)
   customWords: "",      // mots perso (tables, colonnes…) ajoutés à l'autocomplétion
   singleLine: false,    // vim aussi dans les <input> d'une ligne
   startMode: "insert",  // mode au focus : "insert" ou "normal"

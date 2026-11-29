@@ -6,7 +6,7 @@
   /* ───────────────────────── Réglages ───────────────────────── */
   const DEFAULTS = {
     enabled: true, vim: true, monacoVim: true, autocomplete: true, acInEditors: true,
-    singleLine: false, startMode: "insert", clipboard: true, showBadge: true, minChars: 2, acEnter: true, acMonaco: true, customWords: "", disabledSites: []
+    singleLine: false, startMode: "insert", clipboard: true, showBadge: true, minChars: 2, acEnter: true, acMonaco: true, acPageWords: true, customWords: "", disabledSites: []
   };
   let S = { ...DEFAULTS };
   let siteOff = false;
@@ -921,20 +921,55 @@
     if (/\bfunction\b|=>|\bconst\s+\w+\s*=|console\./.test(s)) return "js";
     return null;
   }
+  // Caractères de mot : lettres de toutes les langues (é, ü, ß…), chiffres, _ et $
+  const WCH = /[\p{L}\p{N}_$]/u;
+  const TOKEN_RE = () => /[\p{L}_$][\p{L}\p{N}_$]*/gu;
+
   // mots perso du menu : séparés par espaces, virgules, retours à la ligne ; "table.colonne" ajoute aussi "table" et "colonne"
-  let customCache = { src: null, words: [] };
-  function customWords() {
+  let customCache = { src: null, words: [], members: new Map() };
+  function customData() {
     const src = S.customWords || "";
-    if (customCache.src === src) return customCache.words;
-    const set = new Set();
+    if (customCache.src === src) return customCache;
+    const set = new Set(), members = new Map();
     for (const raw of src.split(/[\s,;]+/)) {
       const w = raw.trim(); if (!w) continue;
       set.add(w);
-      if (w.includes(".")) w.split(".").forEach((x) => x && set.add(x));
+      if (w.includes(".")) {
+        const parts = w.split(".").filter(Boolean);
+        parts.forEach((x) => set.add(x));
+        for (let k = 0; k + 1 < parts.length; k++) {
+          if (!members.has(parts[k])) members.set(parts[k], new Set());
+          members.get(parts[k]).add(parts[k + 1]);
+        }
+      }
     }
-    customCache = { src, words: [...set] };
-    return customCache.words;
+    customCache = { src, words: [...set], members };
+    return customCache;
   }
+  const customWords = () => customData().words;
+
+  // mots visibles sur la page (énoncé d'exercice, schéma de base de données…), mis en cache 4 s
+  let pageCache = { t: 0, words: new Set() };
+  function pageWords() {
+    if (!S.acPageWords) return new Set();
+    if (Date.now() - pageCache.t < 4000) return pageCache.words;
+    const set = new Set();
+    try {
+      const txt = ((document.body && document.body.innerText) || "").slice(0, 200000);
+      for (const m of txt.matchAll(TOKEN_RE())) if (m[0].length > 2 && m[0].length < 40) set.add(m[0]);
+    } catch (e) {}
+    pageCache = { t: Date.now(), words: set };
+    return set;
+  }
+
+  // « objet. » → membres connus : mes mots (etudiant.nom) + occurrences « objet.x » dans le code
+  function membersOf(obj, s) {
+    const out = new Set(customData().members.get(obj) || []);
+    const re = new RegExp("(?<![\\p{L}\\p{N}_$])" + esc(obj) + "\\.([\\p{L}_$][\\p{L}\\p{N}_$]*)", "gu");
+    for (const m of s.matchAll(re)) out.add(m[1]);
+    return out;
+  }
+
   function fuzzy(w, p) {
     if (w[0].toLowerCase() !== p[0].toLowerCase()) return false;
     let i = 0; const lw = w.toLowerCase(), lp = p.toLowerCase();
@@ -942,64 +977,89 @@
     return i === lp.length;
   }
 
+  // Classement commun (textarea / CodeMirror / Ace et Monaco)
+  // src : "member" > "buf" (dans le code) = "mine" (mes mots) > "page" > "kw"
+  const SRC_RANK = { member: 4, buf: 3, mine: 3, page: 2, kw: 1 };
+  function collectCandidates(prefix, s, start, langId) {
+    let text = s, offset = 0;
+    if (s.length > 300000) { offset = Math.max(0, start - 150000); text = s.slice(offset, start + 150000); }
+    const cand = new Map(); // mot → { c, src }
+    const put = (w, src, c = 0) => {
+      const cur = cand.get(w);
+      if (!cur) cand.set(w, { c, src });
+      else { cur.c += c; if (SRC_RANK[src] > SRC_RANK[cur.src]) cur.src = src; }
+    };
+    for (const m of text.matchAll(TOKEN_RE())) {
+      if (m[0].length < 2 || m.index + offset === start) continue; // ignore le mot en cours de frappe
+      put(m[0], "buf", 1);
+    }
+    for (const w of customWords()) put(w, "mine");
+    for (const w of pageWords()) put(w, "page");
+    const lang = normLang(langId) || guessLang(s);
+    let kws = lang ? KWSET[lang] : [];
+    if (lang === "sql" && prefix === prefix.toLowerCase()) kws = kws.map((k) => k.toLowerCase());
+    for (const k of kws) put(k, "kw");
+    // après un point : membres de l'objet
+    let obj = null;
+    if (s[start - 1] === ".") {
+      let j = start - 1; while (j > 0 && WCH.test(s[j - 1])) j--;
+      obj = s.slice(j, start - 1) || null;
+      if (obj) for (const w of membersOf(obj, s)) put(w, "member");
+    }
+    return { cand, obj };
+  }
+  function rankWords(prefix, s, start, langId, limit) {
+    const { cand, obj } = collectCandidates(prefix, s, start, langId);
+    const lp = prefix.toLowerCase(), out = [];
+    for (const [w, info] of cand) {
+      if (w === prefix) continue;
+      if (obj && !prefix && info.src !== "member") continue; // « etudiant. » sans rien : seulement les colonnes
+      let sc = 0;
+      if (!prefix) sc = 3;
+      else if (w.startsWith(prefix)) sc = 3;
+      else if (w.toLowerCase().startsWith(lp)) sc = 2;
+      else if (prefix.length >= 2 && fuzzy(w, prefix)) sc = 1;
+      if (sc) out.push({ w, sc, c: info.c, src: info.src });
+    }
+    out.sort((a, b) => b.sc - a.sc || SRC_RANK[b.src] - SRC_RANK[a.src] || b.c - a.c || a.w.length - b.w.length || a.w.localeCompare(b.w));
+    return limit ? out.slice(0, limit) : out;
+  }
+
   const AC = {
     open: false, ad: null, items: [], sel: 0, moved: false, start: 0, end: 0, timer: null,
+    // Mise à jour planifiée : les éditeurs (CodeMirror 6 surtout) appliquent la frappe un peu après
+    // le keydown, donc on recalcule aussi sur l'événement input et une 2e fois peu après.
     schedule(ad, key) {
-      if (key.length === 1 || key === "<BS>") {
+      if (key == null || key.length === 1 || key === "<BS>") {
         clearTimeout(this.timer);
-        this.timer = setTimeout(() => this.update(ad, false), 0);
+        this.timer = setTimeout(() => { this.update(ad, false); this.timer = setTimeout(() => this.update(ad, false, true), 60); }, 10);
       } else if (this.open) this.hide();
     },
-    update(ad, force) {
+    update(ad, force, quiet) {
       try {
         if (!active() || !S.autocomplete || !ad.acAllowed()) return this.hide();
         if (ad.nativePopup()) return this.hide();
         const s = ad.getText(), sel = ad.getSel();
         if (sel.anchor !== sel.head) return this.hide();
         const p = sel.head;
-        let i = p; while (i > 0 && /[\w$]/.test(s[i - 1])) i--;
+        let i = p; while (i > 0 && WCH.test(s[i - 1])) i--;
         const prefix = s.slice(i, p);
-        if (/^\d/.test(prefix) || (!force && prefix.length < S.minChars) || (!prefix && !force)) return this.hide();
+        const afterDot = s[i - 1] === "." && i >= 2 && WCH.test(s[i - 2]);
+        if (/^\d/.test(prefix)) return this.hide();
+        if (!force && !afterDot && prefix.length < S.minChars) return this.hide();
         this.ad = ad;
-        const items = this.rank(prefix, s, i, p);
+        const items = rankWords(prefix, s, i, ad.lang ? ad.lang() : null, 15);
         if (!items.length) return this.hide();
-        this.ad = ad; this.items = items; this.sel = 0; this.moved = false; this.start = i; this.end = p;
+        // évite de reconstruire le popup si rien n'a changé (2e passe)
+        if (quiet && this.open && this.start === i && this.end === p) return;
+        const keepSel = this.open && this.moved && this.items[this.sel] ? items.findIndex((x) => x.w === this.items[this.sel].w) : -1;
+        this.items = items; this.sel = keepSel >= 0 ? keepSel : 0; this.moved = keepSel >= 0; this.start = i; this.end = p;
         const c = ad.coords(i);
         if (!c) return this.hide();
         this.open = true;
-        UI.showAC(items, 0, c, prefix);
+        UI.showAC(items, this.sel, c, prefix);
         setTimeout(() => { if (this.open && ad.nativePopup()) this.hide(); }, 180);
       } catch (e) { this.hide(); }
-    },
-    rank(prefix, s, start, end) {
-      let text = s;
-      if (s.length > 300000) text = s.slice(Math.max(0, start - 150000), start + 150000);
-      const counts = new Map();
-      const re = /[A-Za-z_$][\w$]*/g; let m;
-      while ((m = re.exec(text))) {
-        const w = m[0];
-        if (w.length < 2) continue;
-        if (text === s && m.index === start) continue; // mot en cours de frappe
-        counts.set(w, (counts.get(w) || 0) + 1);
-      }
-      const lang = (this.ad && this.ad.lang && normLang(this.ad.lang())) || guessLang(s);
-      let kws = lang ? KWSET[lang] : [];
-      if (lang === "sql" && prefix === prefix.toLowerCase()) kws = kws.map((k) => k.toLowerCase()); // select… en minuscules si tu tapes en minuscules
-      const isKw = new Set(kws);
-      for (const k of kws) if (!counts.has(k)) counts.set(k, 0);
-      const mine = new Set(customWords());
-      for (const k of mine) if (!counts.has(k)) counts.set(k, 0);
-      const lp = prefix.toLowerCase(), out = [];
-      for (const [w, c] of counts) {
-        if (w === prefix) continue;
-        let sc = 0;
-        if (w.startsWith(prefix)) sc = 3;
-        else if (w.toLowerCase().startsWith(lp)) sc = 2;
-        else if (prefix.length >= 2 && fuzzy(w, prefix)) sc = 1;
-        if (sc) out.push({ w, sc, c, kw: isKw.has(w) && c === 0, mine: mine.has(w) });
-      }
-      out.sort((a, b) => b.sc - a.sc || (b.c > 0 || b.mine) - (a.c > 0 || a.mine) || b.c - a.c || a.w.length - b.w.length || a.w.localeCompare(b.w));
-      return out.slice(0, 10);
     },
     handleKey(key, ad) {
       if (key === "<C- >") { this.update(ad, true); return true; }
@@ -1032,6 +1092,29 @@
   const UI = {
     host: null, root: null, badgeEl: null, acEl: null, promptWrap: null, promptIn: null, promptCb: null,
     owns(n) { return this.host && (n === this.host || this.host.contains(n)); },
+    // Affiche un élément dans la « top layer » du navigateur (au-dessus des modales et du plein écran du site)
+    show(el, display = "block", raise = false) {
+      el.style.display = display;
+      if (!el.showPopover) return;
+      try {
+        const open = el.matches(":popover-open");
+        if (open && raise) el.hidePopover();
+        if (!open || raise) el.showPopover();
+      } catch (e) {}
+    },
+    hide(el) {
+      if (!el) return;
+      el.style.display = "none";
+      try { if (el.hidePopover && el.matches(":popover-open")) el.hidePopover(); } catch (e) {}
+    },
+    toast(msg) {
+      this.ensure();
+      const t = this.root.querySelector(".toast");
+      t.textContent = msg;
+      this.show(t, "block", true);
+      clearTimeout(this.toastTimer);
+      this.toastTimer = setTimeout(() => this.hide(t), 1800);
+    },
     ensure() {
       if (this.host && this.host.isConnected) return;
       this.host = document.createElement("vim-anywhere-ui");
@@ -1042,16 +1125,21 @@
         .b{position:fixed;font:600 11px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:4px 7px;border-radius:5px;
            background:#198754;color:#fff;pointer-events:none;opacity:.92;box-shadow:0 1px 4px #0004;letter-spacing:.3px;display:none;white-space:pre}
         .b.ins{background:#0d6efd}.b.vis{background:#d63384}
-        .ac{position:fixed;display:none;min-width:160px;max-width:380px;background:#1f2328;color:#e6edf3;border:1px solid #3d444d;
-            border-radius:6px;box-shadow:0 6px 24px #0007;font:13px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:3px;overflow:hidden}
+        .b,.ac,.pw,.toast{inset:auto;margin:0}
+        .b,.toast{border:0}
+        .ac{position:fixed;display:none;min-width:180px;max-width:420px;max-height:min(340px,45vh);overflow-y:auto;overscroll-behavior:contain;background:#1f2328;color:#e6edf3;border:1px solid #3d444d;
+            border-radius:6px;box-shadow:0 6px 24px #0009;font:13px/1.2 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;padding:3px;scrollbar-width:thin}
         .it{display:flex;justify-content:space-between;gap:12px;padding:4px 8px;border-radius:4px;cursor:pointer;white-space:nowrap}
         .it.on{background:#1f6feb;color:#fff}
         .it b{color:#7ee787;font-weight:700}.it.on b{color:#fff}
         .tag{opacity:.55;font-size:11px}
+        .tag.mine,.tag.member{opacity:.9;color:#f2cc60}.it.on .tag{color:#fff}
+        .toast{position:fixed;display:none;right:16px;bottom:16px;left:auto;top:auto;background:#198754;color:#fff;padding:8px 12px;border-radius:6px;
+               font:600 12px system-ui,sans-serif;box-shadow:0 4px 16px #0006;pointer-events:none;max-width:360px}
         .pw{position:fixed;display:none;background:#1f2328;border:1px solid #3d444d;border-radius:6px;padding:4px 6px;box-shadow:0 6px 24px #0007;
             font:13px ui-monospace,Menlo,Consolas,monospace;color:#e6edf3;align-items:center;gap:4px}
         .pw input{all:unset;width:240px;font:inherit;color:#e6edf3;caret-color:#7ee787}
-      </style><div class="b"></div><div class="ac"></div><div class="pw"><span class="pk"></span><input spellcheck="false"></div>`;
+      </style><div class="b" popover="manual"></div><div class="ac" popover="manual"></div><div class="pw" popover="manual"><span class="pk"></span><input spellcheck="false"></div><div class="toast" popover="manual"></div>`;
       (document.documentElement || document.body).appendChild(this.host);
       this.badgeEl = this.root.querySelector(".b");
       this.acEl = this.root.querySelector(".ac");
@@ -1066,24 +1154,24 @@
         if (e.key === "Enter" || e.key === "Escape") {
           e.preventDefault();
           const cb = this.promptCb; this.promptCb = null;
-          this.promptWrap.style.display = "none";
+          this.hide(this.promptWrap);
           if (cb) cb(e.key === "Enter" ? this.promptIn.value : null);
         }
       });
       this.promptIn.addEventListener("blur", () => {
-        setTimeout(() => { if (this.promptCb) { const cb = this.promptCb; this.promptCb = null; this.promptWrap.style.display = "none"; cb(null); } }, 0);
+        setTimeout(() => { if (this.promptCb) { const cb = this.promptCb; this.promptCb = null; this.hide(this.promptWrap); cb(null); } }, 0);
       });
     },
     badgeTarget: null,
     badge(v) {
-      if (!v || !S.showBadge || !active()) { if (this.badgeEl) this.badgeEl.style.display = "none"; this.badgeTarget = null; return; }
+      if (!v || !S.showBadge || !active()) { this.hide(this.badgeEl); this.badgeTarget = null; return; }
       this.ensure();
       this.badgeTarget = v;
       const b = this.badgeEl;
       b.textContent = v.label;
       b.className = "b" + (v.mode === "insert" ? " ins" : v.mode === "normal" ? "" : " vis");
       const r = v.a.container.getBoundingClientRect();
-      b.style.display = "block";
+      this.show(b);
       const w = b.offsetWidth, h = b.offsetHeight;
       let top = Math.min(r.bottom - h - 4, window.innerHeight - h - 4);
       let left = Math.min(r.right - w - 4, window.innerWidth - w - 4);
@@ -1091,7 +1179,7 @@
       b.style.top = Math.max(0, top) + "px";
       b.style.left = Math.max(0, left) + "px";
     },
-    hideBadge() { if (this.badgeEl) this.badgeEl.style.display = "none"; this.badgeTarget = null; },
+    hideBadge() { this.hide(this.badgeEl); this.badgeTarget = null; },
     showAC(items, sel, c, prefix) {
       this.ensure();
       const e = this.acEl;
@@ -1100,26 +1188,34 @@
         const d = document.createElement("div");
         d.className = "it" + (i === sel ? " on" : ""); d.dataset.i = i;
         const name = document.createElement("span");
-        if (it.sc >= 2) { const b = document.createElement("b"); b.textContent = it.w.slice(0, prefix.length); name.append(b, it.w.slice(prefix.length)); }
+        if (it.sc >= 2 && prefix) { const b = document.createElement("b"); b.textContent = it.w.slice(0, prefix.length); name.append(b, it.w.slice(prefix.length)); }
         else name.textContent = it.w;
-        const tag = document.createElement("span"); tag.className = "tag"; tag.textContent = it.mine ? "perso" : it.kw ? "kw" : "abc";
+        const tag = document.createElement("span"); tag.className = "tag"; tag.className = "tag " + it.src; tag.textContent = { member: "membre", buf: "code", mine: "perso", page: "page", kw: "mot-clé" }[it.src] || "";
         d.append(name, tag); e.appendChild(d);
       });
-      e.style.display = "block";
+      this.show(e, "block", true);
+      e.scrollTop = 0;
       const h = e.offsetHeight, w = e.offsetWidth;
       let top = c.bottom + 2;
-      if (top + h > window.innerHeight) top = Math.max(0, c.top - h - 2);
+      // pas la place en dessous → au-dessus du curseur ; pas la place non plus → contre le bas de l'écran
+      if (top + h > window.innerHeight) top = c.top - h - 2 >= 0 ? c.top - h - 2 : Math.max(0, window.innerHeight - h - 4);
       e.style.top = top + "px";
       e.style.left = Math.max(0, Math.min(c.left, window.innerWidth - w - 4)) + "px";
     },
-    selectAC(i) { this.acEl.querySelectorAll(".it").forEach((n, k) => n.classList.toggle("on", k === i)); this.acEl.children[i]?.scrollIntoView?.({ block: "nearest" }); },
-    hideAC() { if (this.acEl) this.acEl.style.display = "none"; },
+    selectAC(i) {
+      const e = this.acEl;
+      e.querySelectorAll(".it").forEach((n, k) => n.classList.toggle("on", k === i));
+      const n = e.children[i]; if (!n) return;
+      if (n.offsetTop < e.scrollTop) e.scrollTop = n.offsetTop - 3;
+      else if (n.offsetTop + n.offsetHeight > e.scrollTop + e.clientHeight) e.scrollTop = n.offsetTop + n.offsetHeight - e.clientHeight + 3;
+    },
+    hideAC() { this.hide(this.acEl); },
     prompt(v, kind) {
       this.ensure();
       const r = v.a.container.getBoundingClientRect();
       this.root.querySelector(".pk").textContent = kind;
       this.promptIn.value = "";
-      this.promptWrap.style.display = "flex";
+      this.show(this.promptWrap, "flex", true);
       const h = this.promptWrap.offsetHeight;
       this.promptWrap.style.left = Math.max(0, r.left + 4) + "px";
       this.promptWrap.style.top = Math.max(0, Math.min(r.bottom - h - 4, window.innerHeight - h - 4)) + "px";
@@ -1157,10 +1253,58 @@
   const stop = (e) => { e.preventDefault(); e.stopImmediatePropagation(); };
   const targetOf = (e) => { const p = e.composedPath && e.composedPath(); return (p && p[0]) || e.target; };
 
+  // Mot à ajouter à « Mes mots » : la sélection, sinon le mot sous le curseur (avec table.colonne)
+  function wordAround(text, pos) {
+    const W = /[\p{L}\p{N}_$.]/u;
+    let a = pos, b = pos;
+    while (a > 0 && W.test(text[a - 1])) a--;
+    while (b < text.length && W.test(text[b])) b++;
+    return text.slice(a, b).replace(/^\.+|\.+$/g, "");
+  }
+  function wordForShortcut(t) {
+    // Monaco (LeetCode)
+    const m = window.monaco;
+    if (m && m.editor && m.editor.getEditors && t.closest && t.closest(".monaco-editor")) {
+      const ed = m.editor.getEditors().find((x) => x.hasTextFocus && x.hasTextFocus());
+      if (ed) {
+        const model = ed.getModel(), sel = ed.getSelection();
+        if (sel && !sel.isEmpty()) return model.getValueInRange(sel);
+        return wordAround(model.getValue(), model.getOffsetAt(ed.getPosition()));
+      }
+    }
+    const ad = adapterFor(t);
+    if (ad) {
+      const s = ad.getText(), { anchor, head } = ad.getSel();
+      const v = engines.get(ad);
+      if (anchor !== head && !(v && v.mode === "normal")) return s.slice(Math.min(anchor, head), Math.max(anchor, head));
+      return wordAround(s, v && v.mode === "normal" ? Math.min(anchor, head) + 1 : head);
+    }
+    return String(window.getSelection() || "");
+  }
+  function requestAddWords(text) {
+    text = (text || "").trim();
+    if (!text) { UI.toast("Aucun mot sous le curseur"); return; }
+    document.dispatchEvent(new CustomEvent("vimanywhere:addwords", { detail: text }));
+  }
+  document.addEventListener("vimanywhere:added", (e) => {
+    try {
+      const r = JSON.parse(e.detail);
+      if (r.error) UI.toast("Impossible d'enregistrer : " + r.error);
+      else if (!r.added.length) UI.toast("Déjà dans mes mots : " + r.words.join(", "));
+      else UI.toast("Ajouté à mes mots : " + r.added.join(", "));
+    } catch (err) {}
+  });
+
   function onKeyDown(e) {
     if (SYNTH || !active() || e.isComposing || e.keyCode === 229) return;
     const t = targetOf(e);
     if (UI.owns(t)) return;
+    // Alt+Maj+A : ajouter la sélection / le mot sous le curseur à « Mes mots »
+    if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === "KeyA") {
+      stop(e);
+      requestAddWords(wordForShortcut(t));
+      return;
+    }
     const ad = adapterFor(t);
     if (!ad) { AC.hide(); return; }
     const key = normKey(e);
@@ -1178,6 +1322,17 @@
     if (inInsert && S.autocomplete && ad.acAllowed()) AC.schedule(ad, key);
   }
   window.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("input", (e) => {
+    if (!active() || !S.autocomplete || SYNTH) return;
+    const t = targetOf(e);
+    if (UI.owns(t)) return;
+    const ad = adapterFor(t);
+    if (!ad || !ad.acAllowed()) return;
+    const v = engines.get(ad);
+    if (v && v.mode !== "insert") return;
+    if (e.inputType && !/^(insertText|insertCompositionText|deleteContentBackward|insertReplacementText)$/.test(e.inputType)) return;
+    AC.schedule(ad, null);
+  }, true);
 
   // en mode normal, rien ne doit être tapé (sécurité IME / beforeinput)
   window.addEventListener("beforeinput", (e) => {
@@ -1250,27 +1405,29 @@
     if (!active() || !S.autocomplete || !S.acMonaco) return { suggestions: [] };
     const w = model.getWordUntilPosition(position);
     const prefix = w.word || "";
-    if (prefix.length < Math.min(S.minChars, 2) || /^\d/.test(prefix)) return { suggestions: [] };
-    const range = { startLineNumber: position.lineNumber, endLineNumber: position.lineNumber, startColumn: w.startColumn, endColumn: w.endColumn };
     const text = model.getValue();
-    const counts = new Map(), re = /[A-Za-z_$][\w$]*/g;
-    const cur = model.getOffsetAt({ lineNumber: position.lineNumber, column: w.startColumn });
-    let mt;
-    while ((mt = re.exec(text))) if (mt[0].length > 1 && mt.index !== cur) counts.set(mt[0], (counts.get(mt[0]) || 0) + 1);
-    const lang = normLang(model.getLanguageId ? model.getLanguageId() : model.getModeId && model.getModeId()) || guessLang(text);
-    let kws = lang ? KWSET[lang] : [];
-    if (lang === "sql" && prefix === prefix.toLowerCase()) kws = kws.map((k) => k.toLowerCase());
-    const K = m.languages.CompletionItemKind, out = [];
-    for (const [word, c] of counts) if (word !== prefix) out.push({ label: word, kind: K.Text, insertText: word, range, sortText: "1" + String(9999 - Math.min(c, 9999)).padStart(4, "0") + word });
-    for (const k of customWords()) if (!counts.has(k) && k !== prefix) { counts.set(k, 0); out.push({ label: k, kind: K.Field, detail: "perso", insertText: k, range, sortText: "15" + k }); }
-    for (const k of kws) if (!counts.has(k) && k !== prefix) out.push({ label: k, kind: K.Keyword, insertText: k, range, sortText: "2" + k });
-    return { suggestions: out };
+    const start = model.getOffsetAt({ lineNumber: position.lineNumber, column: w.startColumn });
+    const afterDot = text[start - 1] === ".";
+    if (/^\d/.test(prefix) || (!afterDot && prefix.length < Math.min(S.minChars, 2))) return { suggestions: [] };
+    const range = { startLineNumber: position.lineNumber, endLineNumber: position.lineNumber, startColumn: w.startColumn, endColumn: w.endColumn };
+    const langId = model.getLanguageId ? model.getLanguageId() : model.getModeId && model.getModeId();
+    const K = m.languages.CompletionItemKind;
+    const KIND = { member: K.Field, buf: K.Text, mine: K.Variable, page: K.Reference, kw: K.Keyword };
+    const LABEL = { member: "membre", buf: "", mine: "perso", page: "page", kw: "" };
+    // Monaco filtre et trie lui-même ; on lui donne tous les candidats, dans notre ordre de préférence
+    const items = rankWords(prefix, text, start, langId, 400);
+    return {
+      suggestions: items.map((it, i) => ({
+        label: it.w, kind: KIND[it.src], detail: LABEL[it.src] || undefined, insertText: it.w, range,
+        sortText: String(i).padStart(4, "0"),
+      })),
+    };
   }
   function syncMonacoAC(m) {
     if (!m.languages || !m.languages.registerCompletionItemProvider) return;
     if (!monacoProvider) {
       monacoProvider = true;
-      try { m.languages.registerCompletionItemProvider("*", { provideCompletionItems: monacoWords }); } catch (e) {}
+      try { m.languages.registerCompletionItemProvider("*", { triggerCharacters: ["."], provideCompletionItems: monacoWords }); } catch (e) {}
     }
     const on = active() && S.autocomplete && S.acMonaco;
     const EO = m.editor.EditorOption || {};
